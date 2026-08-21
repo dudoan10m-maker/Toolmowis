@@ -1,3 +1,4 @@
+
 import os
 import json
 import sqlite3
@@ -8,12 +9,8 @@ from flask_cors import CORS
 app = Flask(__name__)
 CORS(app)
 
-# PostgreSQL is preferred for permanent storage on Render.
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-
-# Safe fallback: use a writable local path. No /var/data permission error.
 SQLITE_PATH = os.getenv("SQLITE_PATH", "/tmp/toolmowis.db")
-
 
 DEFAULT_PRICING = {
     "base1": 33000, "sale1": 0,
@@ -30,203 +27,6 @@ DEFAULT_PRICING = {
 }
 
 DEFAULT_STATUS = {"locked": False, "message": ""}
-
-
-def use_pg():
-    return bool(DATABASE_URL)
-
-
-def pg_conn():
-    import psycopg2
-    return psycopg2.connect(DATABASE_URL)
-
-
-def sql_conn():
-    parent = os.path.dirname(SQLITE_PATH)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    return sqlite3.connect(SQLITE_PATH)
-
-
-def init_db():
-    if use_pg():
-        con = pg_conn()
-        cur = con.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS app_settings (
-                k TEXT PRIMARY KEY,
-                v TEXT NOT NULL
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS keys (
-                key TEXT PRIMARY KEY,
-                username TEXT,
-                exp BIGINT,
-                max_devices INTEGER DEFAULT 1,
-                accounts TEXT NOT NULL DEFAULT '[]',
-                created BIGINT
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS accounts (
-                account_id TEXT PRIMARY KEY,
-                name TEXT,
-                email TEXT,
-                password TEXT,
-                assigned_key TEXT,
-                assigned_exp BIGINT,
-                max_devices INTEGER DEFAULT 1,
-                deleted BOOLEAN DEFAULT FALSE,
-                created BIGINT
-            )
-        """)
-        con.commit()
-        cur.close()
-        con.close()
-    else:
-        con = sql_conn()
-        cur = con.cursor()
-        cur.execute("CREATE TABLE IF NOT EXISTS app_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-        cur.execute("""CREATE TABLE IF NOT EXISTS keys (
-            key TEXT PRIMARY KEY, username TEXT, exp INTEGER,
-            max_devices INTEGER DEFAULT 1, accounts TEXT NOT NULL DEFAULT '[]',
-            created INTEGER)""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS accounts (
-            account_id TEXT PRIMARY KEY, name TEXT, email TEXT, password TEXT,
-            assigned_key TEXT, assigned_exp INTEGER, max_devices INTEGER DEFAULT 1,
-            deleted INTEGER DEFAULT 0, created INTEGER)""")
-        con.commit()
-        con.close()
-
-
-def now_ms():
-    return int(datetime.now(timezone.utc).timestamp() * 1000)
-
-
-def get_setting(k, default):
-    if use_pg():
-        con = pg_conn()
-        cur = con.cursor()
-        cur.execute("SELECT v FROM app_settings WHERE k=%s", (k,))
-        row = cur.fetchone()
-        cur.close()
-        con.close()
-    else:
-        con = sql_conn()
-        cur = con.cursor()
-        cur.execute("SELECT v FROM app_settings WHERE k=?", (k,))
-        row = cur.fetchone()
-        con.close()
-
-    if not row:
-        return default
-    try:
-        return json.loads(row[0])
-    except Exception:
-        return default
-
-
-def set_setting(k, value):
-    raw = json.dumps(value, ensure_ascii=False)
-    if use_pg():
-        con = pg_conn()
-        cur = con.cursor()
-        cur.execute("""
-            INSERT INTO app_settings(k,v) VALUES(%s,%s)
-            ON CONFLICT(k) DO UPDATE SET v=EXCLUDED.v
-        """, (k, raw))
-        con.commit()
-        cur.close()
-        con.close()
-    else:
-        con = sql_conn()
-        cur = con.cursor()
-        cur.execute("INSERT OR REPLACE INTO app_settings(k,v) VALUES(?,?)", (k, raw))
-        con.commit()
-        con.close()
-
-
-def normalize_pricing(p):
-    p = p or {}
-    plans = p.get("plans") or {}
-    out = dict(DEFAULT_PRICING)
-    out["plans"] = {}
-
-    for n in (1, 2, 3):
-        x = plans.get(str(n), plans.get(n, {}))
-        base = int(x.get("base", p.get(f"base{n}", DEFAULT_PRICING[f"base{n}"])) or 0)
-        sale = int(x.get("sale", p.get(f"sale{n}", DEFAULT_PRICING[f"sale{n}"])) or 0)
-        expiry = x.get("saleExpiry", p.get("saleExpiry"))
-        out[f"base{n}"] = base
-        out[f"sale{n}"] = sale
-        out["plans"][str(n)] = {"base": base, "sale": sale, "saleExpiry": expiry}
-
-    out["saleExpiry"] = p.get("saleExpiry")
-    out["durationMs"] = p.get("durationMs", DEFAULT_PRICING["durationMs"])
-    out["durationLabel"] = p.get("durationLabel", DEFAULT_PRICING["durationLabel"])
-    return out
-
-
-@app.get("/")
-def home():
-    return jsonify({
-        "ok": True,
-        "service": "Toolmowis API",
-        "status": "online"
-    })
-
-
-@app.get("/health")
-def health():
-    return jsonify({
-        "ok": True,
-        "database": "postgres" if use_pg() else "sqlite"
-    })
-
-
-@app.get("/pricing")
-def get_pricing():
-    return jsonify(get_setting("pricing", DEFAULT_PRICING))
-
-
-@app.post("/pricing")
-def save_pricing():
-    data = request.get_json(silent=True) or {}
-    p = normalize_pricing(data)
-
-    for n in (1, 2, 3):
-        base, sale = p[f"base{n}"], p[f"sale{n}"]
-        if base <= 0:
-            return jsonify({"error": f"base{n} invalid"}), 400
-        if sale < 0 or (sale > 0 and sale >= base):
-            return jsonify({"error": f"sale{n} must be lower than base{n}"}), 400
-
-    set_setting("pricing", p)
-    return jsonify({"ok": True, "pricing": p})
-
-
-@app.get("/api/status")
-def get_status():
-    return jsonify(get_setting("status", DEFAULT_STATUS))
-
-
-@app.post("/api/status")
-def save_status():
-    data = request.get_json(silent=True) or {}
-    status = {
-        "locked": bool(data.get("locked", False)),
-        "message": str(data.get("message", "") or "")
-    }
-    set_setting("status", status)
-    return jsonify({"ok": True, **status})
-
-
-if __name__ == "__main__":
-    init_db()
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
-else:
-    init_db()
 
 
 def use_pg():
@@ -619,7 +419,7 @@ def accounts():
     } for r in rows])
 
 
-app.add_url_rule("/api/accounts", view_func=accounts)
+app.add_url_rule("/api/accounts", endpoint="api_accounts", view_func=accounts)
 
 
 if __name__ == "__main__":
@@ -627,4 +427,4 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT","10000")))
 else:
     init_db()
-        
+    
