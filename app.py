@@ -10,8 +10,14 @@ app = Flask(__name__)
 CORS(app)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_PATH = os.getenv("SQLITE_PATH", "/var/data/app.db")
-os.makedirs(os.path.dirname(SQLITE_PATH) or ".", exist_ok=True)
+SQLITE_PATH = os.getenv("SQLITE_PATH", "./app.db")
+# Chỉ tạo thư mục khi người dùng tự cấu hình một đường dẫn có thư mục và thư mục đó có quyền ghi.
+_sql_dir = os.path.dirname(os.path.abspath(SQLITE_PATH))
+if _sql_dir not in ("/", "."):
+    try:
+        os.makedirs(_sql_dir, exist_ok=True)
+    except PermissionError:
+        SQLITE_PATH = "./app.db"
 
 DEFAULT_PRICING = {
     "base1": 33000, "sale1": 0,
